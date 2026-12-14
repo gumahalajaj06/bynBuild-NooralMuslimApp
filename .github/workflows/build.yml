@@ -1,0 +1,157 @@
+name: Build NOOR (Android + iOS)
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  # نسخة Flutter مثبّتة لضمان توافق الحزم. غيّرها هنا فقط عند الحاجة.
+  FLUTTER_VERSION: '3.29.3'
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Preflight
+        run: python3 tool/preflight.py
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Flutter doctor
+        run: flutter doctor -v
+
+      - name: Generate platform folders
+        run: |
+          flutter create --platforms=android,ios --org com.gumah --project-name noor .
+          rm -f test/widget_test.dart
+          python3 tool/patch_platforms.py
+
+      - name: Pub get
+        run: flutter pub get 2>&1 | tee pub_get.log
+
+      - name: Generate launcher icons
+        run: dart run flutter_launcher_icons 2>&1 | tee icons.log
+
+      - name: Analyze (لا يوقف البناء، لكنه يعرض كل الأخطاء دفعة واحدة)
+        continue-on-error: true
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings 2>&1 | tee analyze.log
+
+      - name: Build APK
+        run: |
+          set -o pipefail
+          flutter build apk --release 2>&1 | tee build_apk.log
+
+      - name: Build AAB
+        run: |
+          set -o pipefail
+          flutter build appbundle --release 2>&1 | tee build_aab.log
+
+      - name: Collect error summary
+        if: failure()
+        run: |
+          {
+            echo "## أخطاء البناء"
+            echo '```'
+            grep -h -E "error|Error|FAILURE|What went wrong|Could not|Execution failed" -A3 *.log | head -120
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-logs
+          path: '*.log'
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: noor-android
+          path: |
+            build/app/outputs/flutter-apk/app-release.apk
+            build/app/outputs/bundle/release/app-release.aab
+
+  ios:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Preflight
+        run: python3 tool/preflight.py
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Generate platform folders
+        run: |
+          flutter create --platforms=android,ios --org com.gumah --project-name noor .
+          rm -f test/widget_test.dart
+          python3 tool/patch_platforms.py
+
+      - name: Pub get
+        run: flutter pub get 2>&1 | tee pub_get.log
+
+      - name: Generate launcher icons
+        run: dart run flutter_launcher_icons 2>&1 | tee icons.log
+
+      - name: Build iOS (no codesign)
+        run: |
+          set -o pipefail
+          flutter build ios --release --no-codesign 2>&1 | tee build_ios.log
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/ios/iphoneos/Runner.app Payload/
+          zip -qr noor-unsigned.ipa Payload
+
+      - name: Collect error summary
+        if: failure()
+        run: |
+          {
+            echo "## أخطاء البناء (iOS)"
+            echo '```'
+            grep -h -E "error:|Error|FAILURE|Could not|Exception" -A3 *.log | head -120
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-logs
+          path: '*.log'
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: noor-ios-unsigned
+          path: noor-unsigned.ipa
